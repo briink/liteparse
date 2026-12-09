@@ -3098,6 +3098,33 @@ fn dedup_pair_drops_earlier(items: &[TextItem], i: usize, j: usize, debug: bool)
         return false;
     }
 
+    // Lines of one paragraph are not layers. A font whose FontBBox is far
+    // taller than its glyphs (Source Han Sans / Noto Sans CJK report 2.86 em)
+    // gives every line a loose box that covers most of the next line. Both
+    // boxes are equally tall, so the tall-box guard above does not see it.
+    if dedup_lines_apart(a, b) {
+        if debug {
+            eprintln!(
+                "[extract-debug] DEDUP skip (lines an em apart) i={i} text='{}' j={j} text='{}'",
+                a.text, b.text
+            );
+        }
+        return false;
+    }
+
+    // Neighbours on one line are not layers either. CJK punctuation sits in
+    // a full-width box with its ink in one half, and the next run is tucked
+    // into the empty half, so the two boxes share half an em at one end.
+    if dedup_side_by_side(a, b) {
+        if debug {
+            eprintln!(
+                "[extract-debug] DEDUP skip (side by side) i={i} text='{}' j={j} text='{}'",
+                a.text, b.text
+            );
+        }
+        return false;
+    }
+
     // Different text but strong overlap: likely overpainted text layers
     // (e.g. old/new branding); keep the later one (on top in paint order).
     // Skip when sizes differ wildly (area ratio > 5x) — a small cell value
@@ -4415,6 +4442,90 @@ fn em_clamped_bounds(top: f32, bottom: f32, em: Option<f32>, baseline: Option<f3
     }
 }
 
+/// Some(true) = horizontal (near 0/180), Some(false) = vertical (near 90/270).
+fn dedup_orientation(rotation: f32) -> Option<bool> {
+    let norm = rotation.rem_euclid(360.0);
+    let dist_to = |target: f32| {
+        let d = (norm - target).abs();
+        d.min(360.0 - d)
+    };
+    let d_horiz = dist_to(0.0).min(dist_to(180.0));
+    let d_vert = dist_to(90.0).min(dist_to(270.0));
+    if d_horiz <= 45.0 && d_horiz <= d_vert {
+        Some(true)
+    } else if d_vert < 45.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Two items of the same orientation as `(start, end)` along the line and
+/// across it, plus the smaller em: the font height where known, the box's
+/// extent across the line otherwise. `None` when the orientations differ.
+#[allow(clippy::type_complexity)]
+fn dedup_line_frame(a: &TextItem, b: &TextItem) -> Option<([(f32, f32); 2], [(f32, f32); 2], f32)> {
+    let horizontal = match (dedup_orientation(a.rotation), dedup_orientation(b.rotation)) {
+        (Some(ha), Some(hb)) if ha == hb => ha,
+        _ => return None,
+    };
+    let spans = |it: &TextItem| {
+        let (h, v) = ((it.x, it.x + it.width), (it.y, it.y + it.height));
+        if horizontal { (h, v) } else { (v, h) }
+    };
+    let ((along_a, across_a), (along_b, across_b)) = (spans(a), spans(b));
+    let em = |it: &TextItem, across: (f32, f32)| {
+        let extent = (across.1 - across.0).abs();
+        match it.font_height {
+            Some(fh) if fh > 0.0 => fh.min(extent),
+            _ => extent,
+        }
+    };
+    let em = em(a, across_a).min(em(b, across_b));
+    (em > 0.0).then_some(([along_a, along_b], [across_a, across_b], em))
+}
+
+/// Baseline of an upright item: the loose box runs from the font's ascent to
+/// its descent, so the two say where in the box the baseline lies. `None`
+/// for turned text, without font metrics, or when the box is not that tall:
+/// a run of several fonts or a clamped box hides where the baseline is.
+fn dedup_baseline(it: &TextItem) -> Option<f32> {
+    let (ascent, descent) = (it.font_ascent?, it.font_descent?.abs());
+    let span = (ascent + descent) * it.font_height? / it.font_size?;
+    let turn = it.rotation.rem_euclid(360.0);
+    (turn.min(360.0 - turn) <= 45.0 && ascent > 0.0 && (it.height - span).abs() <= 0.15 * span)
+        .then(|| it.y + it.height * ascent / (ascent + descent))
+}
+
+/// True when `b` sits a line away from `a`: more than half an em between
+/// their baselines. Overpainted layers share a baseline. Without baselines
+/// (turned text, no font metrics) the boxes decide: `b`'s is shifted across
+/// the line, both edges the same way, by more than half an em. A box that
+/// only reaches further on one side (a taller font on the same baseline,
+/// #486's tall loose box) is not shifted.
+fn dedup_lines_apart(a: &TextItem, b: &TextItem) -> bool {
+    let Some((_, [across_a, across_b], em)) = dedup_line_frame(a, b) else {
+        return false;
+    };
+    if let (Some(base_a), Some(base_b)) = (dedup_baseline(a), dedup_baseline(b)) {
+        return (base_a - base_b).abs() > 0.5 * em;
+    }
+    let (d0, d1) = (across_b.0 - across_a.0, across_b.1 - across_a.1);
+    d0 * d1 > 0.0 && d0.abs().min(d1.abs()) > 0.5 * em
+}
+
+/// True when `a` and `b` follow each other on one line: one starts a quarter
+/// em or more before the other and ends before it too, and they share an em
+/// at most. A layer painted over another starts where the other starts.
+fn dedup_side_by_side(a: &TextItem, b: &TextItem) -> bool {
+    let Some(([along_a, along_b], _, em)) = dedup_line_frame(a, b) else {
+        return false;
+    };
+    let (d0, d1) = (along_b.0 - along_a.0, along_b.1 - along_a.1);
+    let shared = along_a.1.min(along_b.1) - along_a.0.max(along_b.0);
+    d0 * d1 > 0.0 && d0.abs() >= 0.25 * em && shared <= em
+}
+
 /// True when two items print on the same line, for the dedupe overpaint
 /// check. Overpainted layers share a baseline; adjacent lines 10pt apart
 /// must never dedupe even when a pathological loose box makes them overlap
@@ -4422,24 +4533,7 @@ fn em_clamped_bounds(top: f32, bottom: f32, em: Option<f32>, baseline: Option<f3
 /// horizontal centers, with 50% of the smaller extent as slack for slight
 /// restamp offsets.
 fn dedup_same_line(a: &TextItem, b: &TextItem) -> bool {
-    fn orientation(rotation: f32) -> Option<bool> {
-        // Some(true) = horizontal (near 0/180), Some(false) = vertical (near 90/270).
-        let norm = rotation.rem_euclid(360.0);
-        let dist_to = |target: f32| {
-            let d = (norm - target).abs();
-            d.min(360.0 - d)
-        };
-        let d_horiz = dist_to(0.0).min(dist_to(180.0));
-        let d_vert = dist_to(90.0).min(dist_to(270.0));
-        if d_horiz <= 45.0 && d_horiz <= d_vert {
-            Some(true)
-        } else if d_vert < 45.0 {
-            Some(false)
-        } else {
-            None
-        }
-    }
-    match (orientation(a.rotation), orientation(b.rotation)) {
+    match (dedup_orientation(a.rotation), dedup_orientation(b.rotation)) {
         (Some(true), Some(true)) => {
             let ha = a.height.abs();
             let hb = b.height.abs();
@@ -6028,6 +6122,128 @@ mod tests {
         ];
         dedup_overlapping_items(&mut items, false);
         assert_eq!(items.len(), 2);
+    }
+
+    fn ti_em(text: &str, x: f32, y: f32, w: f32, h: f32, em: f32) -> TextItem {
+        TextItem {
+            font_size: Some(em),
+            font_height: Some(em),
+            ..ti(text, x, y, w, h)
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_adjacent_lines_of_font_with_tall_bbox() {
+        // Source Han Sans (FontBBox [-1002 -1048 2928 1808], Ascent 1808,
+        // Descent -1048): a 15pt line has a 42.8pt loose box, so two lines
+        // 18pt apart overlap by 58% at equal heights and equal left edges.
+        let mut items = vec![
+            ti_em("第一章", 1267.9, 18.3, 45.48, 42.81, 15.0),
+            ti_em("保护环境", 1267.9, 36.3, 60.72, 42.81, 15.0),
+        ];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 2, "the first line of a paragraph must survive");
+        // The same pair set vertically (rotated 90 degrees).
+        let mut items = vec![
+            TextItem {
+                rotation: 90.0,
+                ..ti_em("第一章", 18.3, 100.0, 42.81, 45.48, 15.0)
+            },
+            TextItem {
+                rotation: 90.0,
+                ..ti_em("保护环境", 36.3, 100.0, 42.81, 60.72, 15.0)
+            },
+        ];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn dedup_keeps_line_inside_tall_bbox_of_line_above() {
+        // A 13pt Source Han Sans label (37pt loose box) above a figure in a
+        // Latin font: the label's box swallows 70% of the figure's, and the
+        // two heights differ by 2.49x, just under the tall-box guard.
+        let label = TextItem {
+            font_ascent: Some(23.5),
+            font_descent: Some(-13.6),
+            ..ti_em("商务旅行", 1245.6, 712.5, 52.0, 37.08, 13.0)
+        };
+        let figure = TextItem {
+            font_ascent: Some(12.1),
+            font_descent: Some(-2.8),
+            ..ti_em("4.35%", 1245.6, 739.1, 34.22, 14.92, 13.4)
+        };
+        let mut items = vec![label.clone(), figure.clone()];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 2, "baselines 16pt apart are two lines");
+        // The same two fonts on one baseline are one line: still a layer.
+        let mut items = vec![label, TextItem { y: 723.9, ..figure }];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 1);
+        // A run of two fonts has no single baseline in its box; the shift
+        // of the boxes still tells the second line of a table cell apart.
+        let mixed = TextItem {
+            font_ascent: Some(6.8),
+            font_descent: Some(-1.6),
+            ..ti_em("76.9489 吨 / 年 271.333", 1001.0, 351.3, 88.13, 21.79, 7.5)
+        };
+        let unit = TextItem {
+            font_ascent: Some(13.56),
+            font_descent: Some(-7.86),
+            ..ti_em("吨 / 年", 1065.0, 357.6, 21.73, 21.43, 7.5)
+        };
+        let mut items = vec![mixed, unit];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn dedup_keeps_run_tucked_against_full_width_punctuation() {
+        // Japanese punctuation in a full-width box, the neighbouring run set
+        // into its empty half: 50-57% of the punctuation's box is shared.
+        for (first, second) in [
+            (
+                ti_em("マツダ", 774.8, 197.0, 24.72, 8.5, 8.5),
+                ti_em("。", 770.9, 197.0, 8.5, 8.5, 8.5),
+            ),
+            (
+                ti_em("「", 672.9, 295.0, 8.5, 8.5, 8.5),
+                ti_em("の価値を", 643.0, 295.0, 34.28, 8.5, 8.5),
+            ),
+            (
+                ti_em("「を", 439.9, 328.4, 10.25, 7.0, 7.0),
+                ti_em("」", 436.4, 328.4, 7.0, 7.0, 7.0),
+            ),
+            // A narrow digit after a full-width comma ends 1pt past it.
+            (
+                ti_em("2", 626.2, 205.5, 3.85, 17.14, 6.0),
+                ti_em("、", 623.0, 205.5, 6.0, 17.14, 6.0),
+            ),
+        ] {
+            let mut items = vec![first, second];
+            dedup_overlapping_items(&mut items, false);
+            assert_eq!(items.len(), 2, "a neighbour is not an overpainted layer");
+        }
+    }
+
+    #[test]
+    fn dedup_still_drops_overpainted_layer_with_font_metrics() {
+        // Same origin, different text and length: the later layer wins,
+        // also when the font's box is taller than its em.
+        let mut items = vec![
+            ti_em("旧品牌", 100.0, 18.3, 45.0, 42.81, 15.0),
+            ti_em("新品牌名称", 100.0, 18.3, 75.0, 42.81, 15.0),
+        ];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "新品牌名称");
+        // A slight restamp offset (2pt down, 1pt right) is still one line.
+        let mut items = vec![
+            ti_em("old name", 100.0, 50.0, 40.0, 10.0, 10.0),
+            ti_em("new name", 101.0, 52.0, 40.0, 10.0, 10.0),
+        ];
+        dedup_overlapping_items(&mut items, false);
+        assert_eq!(items.len(), 1);
     }
 
     #[test]
